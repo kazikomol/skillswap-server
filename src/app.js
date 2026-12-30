@@ -12,18 +12,47 @@ import { seedIfEmpty } from "./seed.js";
 const CATEGORIES = ["Development", "Design", "Writing", "Marketing", "Video Editing", "Data Entry"];
 const JWT_SECRET = process.env.JWT_SECRET || "skillswap-local-dev-secret-change-me";
 const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
+const IS_PROD = process.env.NODE_ENV === "production";
+if (IS_PROD && (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32)) {
+  throw new Error("JWT_SECRET must be set to a long random value in production.");
+}
+// Only the real client site may call the API with cookies. Localhost is
+// allowed outside production so the Next.js site can run on this computer.
+const ALLOWED_ORIGINS = IS_PROD
+  ? [CLIENT_URL]
+  : [CLIENT_URL, "http://localhost:3000", "http://127.0.0.1:3000"];
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 
 export const app = express();
-app.use(helmet());
-app.use(express.json({ limit: "1mb" }));
+app.disable("x-powered-by");
+app.set("trust proxy", 1);
+app.use(helmet({ crossOriginResourcePolicy: { policy: "same-site" } }));
+// Stripe webhook needs the raw body for signature verification, so it is
+// registered before the JSON parser (handler is defined further below).
+app.post("/api/payments/webhook", express.raw({ type: "application/json", limit: "1mb" }), stripeWebhook);
+app.use(express.json({ limit: "100kb" }));
 app.use(
   cors({
-    origin: [CLIENT_URL, "http://localhost:3000", "http://127.0.0.1:3000"],
+    origin(origin, callback) {
+      if (!origin || ALLOWED_ORIGINS.includes(origin)) return callback(null, true);
+      return callback(new Error("Origin not allowed by CORS."));
+    },
     credentials: true,
   })
 );
-app.use("/api/auth", rateLimit({ windowMs: 15 * 60 * 1000, max: 100 }));
+// CSRF guard for cookie auth: a browser request that changes data must come
+// from our own client site. (SameSite cookie below is the second layer.)
+app.use("/api", (req, res, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const origin = req.headers.origin;
+  if (origin && !ALLOWED_ORIGINS.includes(origin)) {
+    return res.status(403).json({ message: "Request origin is not allowed." });
+  }
+  return next();
+});
+app.use("/api", rateLimit({ windowMs: 15 * 60 * 1000, max: 600, standardHeaders: true, legacyHeaders: false }));
+app.use("/api/auth", rateLimit({ windowMs: 15 * 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false }));
+const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false });
 
 const id = () => crypto.randomUUID();
 const now = () => new Date().toISOString();
@@ -35,16 +64,22 @@ function publicUser(user) {
 }
 
 function signToken(user) {
-  return jwt.sign({ sub: user.id, role: user.role }, JWT_SECRET, { expiresIn: "7d" });
+  return jwt.sign({ sub: user.id, role: user.role }, JWT_SECRET, { expiresIn: "7d", algorithm: "HS256" });
 }
 
+// Production: client and server are on different domains, so the cookie
+// needs SameSite=None + Secure. Localhost: Lax is enough and Secure would
+// stop the cookie working over plain http.
+const cookieOptions = {
+  httpOnly: true,
+  sameSite: IS_PROD ? "none" : "lax",
+  secure: IS_PROD,
+  path: "/",
+  maxAge: 7 * 24 * 60 * 60 * 1000,
+};
+
 function setAuthCookie(res, user) {
-  res.cookie("ss_token", signToken(user), {
-    httpOnly: true,
-    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-    secure: process.env.NODE_ENV === "production",
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+  res.cookie("ss_token", signToken(user), cookieOptions);
 }
 
 function readToken(req) {
@@ -57,7 +92,7 @@ function readToken(req) {
 
 function requireAuth(req, res, next) {
   try {
-    const payload = jwt.verify(readToken(req) || "", JWT_SECRET);
+    const payload = jwt.verify(readToken(req) || "", JWT_SECRET, { algorithms: ["HS256"] });
     const user = store.byId("users", payload.sub);
     if (!user) return res.status(401).json({ message: "Please log in again." });
     if (user.status === "blocked") return res.status(403).json({ message: "Your account has been blocked by the admin." });
@@ -87,7 +122,13 @@ function taskWithClient(task) {
   return { ...task, clientName: client ? client.name : "Unknown client", proposalCount };
 }
 
-const isEmail = (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v || "");
+const isEmail = (v) => typeof v === "string" && v.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v);
+const isSafeUrl = (v) => {
+  if (typeof v !== "string" || v.length > 500) return false;
+  try { return ["http:", "https:"].includes(new URL(v).protocol); } catch { return false; }
+};
+const cleanText = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
+const queryText = (v, max = 100) => (typeof v === "string" ? v.slice(0, max) : "");
 
 // ---------- health ----------
 app.get("/api/health", (req, res) => {
@@ -101,41 +142,47 @@ app.get("/api/auth/providers", (req, res) => {
 
 app.post("/api/auth/register", async (req, res) => {
   const { name, email, photoURL, password, role, skills } = req.body || {};
-  if (!name?.trim()) return res.status(400).json({ message: "Please write your name." });
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 80) return res.status(400).json({ message: "Please write your name." });
   if (!isEmail(email)) return res.status(400).json({ message: "Please write a valid email address." });
-  if (!password || password.length < 6) return res.status(400).json({ message: "Password must be at least 6 characters." });
+  if (typeof password !== "string" || password.length < 8 || password.length > 128) return res.status(400).json({ message: "Password must be at least 8 characters." });
+  if (photoURL && !isSafeUrl(photoURL)) return res.status(400).json({ message: "Photo URL must start with http:// or https://." });
   if (!["client", "freelancer"].includes(role)) return res.status(400).json({ message: "Please choose Client or Freelancer." });
   const cleanEmail = email.trim().toLowerCase();
   if (store.findOne("users", (u) => u.email === cleanEmail)) {
-    return res.status(409).json({ message: "An account with this email already exists. Try logging in." });
+    // Generic message on purpose: do not confirm which emails are registered.
+    return res.status(400).json({ message: "We could not create the account with these details. If you already have an account, try logging in." });
   }
   const user = {
     id: id(), name: name.trim(), email: cleanEmail,
     password: bcrypt.hashSync(password, 10), role, status: "active",
     photoURL: photoURL?.trim() || "",
-    skills: Array.isArray(skills) ? skills.map(String).slice(0, 8) : [],
+    skills: Array.isArray(skills) ? skills.filter((s) => typeof s === "string").map((s) => s.trim().slice(0, 40)).filter(Boolean).slice(0, 8) : [],
     createdAt: now(),
   };
   await store.insert("users", user);
   setAuthCookie(res, user);
-  res.status(201).json({ user: publicUser(user), token: signToken(user) });
+  res.status(201).json({ user: publicUser(user) });
 });
 
-app.post("/api/auth/login", async (req, res) => {
+app.post("/api/auth/login", loginLimiter, async (req, res) => {
   const { email, password } = req.body || {};
-  const user = store.findOne("users", (u) => u.email === (email || "").trim().toLowerCase());
-  if (!user || !user.password || !bcrypt.compareSync(password || "", user.password)) {
+  const user = store.findOne("users", (u) => u.email === queryText(email, 254).trim().toLowerCase());
+  // Compare against a dummy hash when the email is unknown, so response
+  // timing does not reveal whether an account exists.
+  const hash = user?.password || "$2a$10$invalidinvalidinvalidinvalidinvalidinvalidinvalidinv";
+  const passwordOk = typeof password === "string" && password.length <= 128 && bcrypt.compareSync(password, hash);
+  if (!user || !user.password || !passwordOk) {
     return res.status(401).json({ message: "Email or password is not correct." });
   }
   if (user.status === "blocked") {
     return res.status(403).json({ message: "Your account has been blocked by the admin. You cannot log in." });
   }
   setAuthCookie(res, user);
-  res.json({ user: publicUser(user), token: signToken(user) });
+  res.json({ user: publicUser(user) });
 });
 
 app.post("/api/auth/logout", (req, res) => {
-  res.clearCookie("ss_token", { httpOnly: true, sameSite: "lax" });
+  res.clearCookie("ss_token", { ...cookieOptions, maxAge: undefined });
   res.json({ message: "Logged out." });
 });
 
@@ -148,7 +195,7 @@ app.get("/api/auth/google", (req, res) => {
     return res.status(501).json({ message: "Google login is not configured yet. Please use email and password." });
   }
   const role = req.query.role === "freelancer" ? "freelancer" : "client";
-  const state = jwt.sign({ role }, JWT_SECRET, { expiresIn: "10m" });
+  const state = jwt.sign({ role, purpose: "google-oauth", nonce: crypto.randomUUID() }, JWT_SECRET, { expiresIn: "10m", algorithm: "HS256" });
   const params = new URLSearchParams({
     client_id: process.env.GOOGLE_CLIENT_ID,
     redirect_uri: `${process.env.SERVER_URL || "http://localhost:5000"}/api/auth/google/callback`,
@@ -160,7 +207,9 @@ app.get("/api/auth/google", (req, res) => {
 app.get("/api/auth/google/callback", async (req, res) => {
   try {
     const { code, state } = req.query;
-    const { role } = jwt.verify(state, JWT_SECRET);
+    if (typeof code !== "string" || typeof state !== "string") throw new Error("Missing Google code/state");
+    const { role, purpose } = jwt.verify(state, JWT_SECRET, { algorithms: ["HS256"] });
+    if (purpose !== "google-oauth" || !["client", "freelancer"].includes(role)) throw new Error("Bad Google state");
     const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -176,11 +225,14 @@ app.get("/api/auth/google/callback", async (req, res) => {
       headers: { Authorization: `Bearer ${tokens.access_token}` },
     });
     const profile = await profileRes.json();
-    let user = store.findOne("users", (u) => u.email === profile.email);
+    // Only trust a verified Google email; never create an admin from Google.
+    if (!profile.email || profile.email_verified !== true) throw new Error("Google email not verified");
+    const googleEmail = String(profile.email).trim().toLowerCase();
+    let user = store.findOne("users", (u) => u.email === googleEmail);
     if (!user) {
       user = {
-        id: id(), name: profile.name || "SkillSwap User", email: profile.email,
-        password: null, role, status: "active", photoURL: profile.picture || "",
+        id: id(), name: cleanText(profile.name, 80) || "SkillSwap User", email: googleEmail, googleId: profile.sub || "",
+        password: null, role, status: "active", photoURL: isSafeUrl(profile.picture || "") ? profile.picture : "",
         skills: [], createdAt: now(),
       };
       await store.insert("users", user);
@@ -204,9 +256,11 @@ app.get("/api/tasks/featured", (req, res) => {
 app.get("/api/tasks", (req, res) => {
   const page = Math.max(1, parseInt(req.query.page) || 1);
   const limit = Math.min(24, Math.max(1, parseInt(req.query.limit) || 9));
-  const search = (req.query.search || "").toLowerCase();
-  const category = req.query.category || "";
-  const sort = req.query.sort || "newest";
+  // Only plain strings are accepted here; objects like ?search[$gt]= are
+  // ignored instead of reaching the data layer.
+  const search = queryText(req.query.search).toLowerCase();
+  const category = queryText(req.query.category, 40);
+  const sort = queryText(req.query.sort, 20) || "newest";
   let tasks = store.find("tasks", (t) => t.status === "Open");
   if (search) tasks = tasks.filter((t) => t.title.toLowerCase().includes(search));
   if (category && CATEGORIES.includes(category)) tasks = tasks.filter((t) => t.category === category);
@@ -243,12 +297,12 @@ app.get("/api/tasks/:id", requireAuth, (req, res) => {
 // ---------- client ----------
 function validateTask(body) {
   const { title, category, description, budget, deadline, deliverables } = body || {};
-  if (!title?.trim() || title.trim().length < 8) return "Title should be at least 8 characters.";
+  if (typeof title !== "string" || title.trim().length < 8 || title.trim().length > 120) return "Title should be between 8 and 120 characters.";
   if (!CATEGORIES.includes(category)) return "Please choose a valid category.";
-  if (!description?.trim() || description.trim().length < 30) return "Please write a description of at least 30 characters so freelancers understand the work.";
-  if (!Number.isFinite(Number(budget)) || Number(budget) < 100) return "Budget should be at least ৳100.";
+  if (typeof description !== "string" || description.trim().length < 30 || description.trim().length > 3000) return "Please write a description of 30 to 3000 characters so freelancers understand the work.";
+  if (!Number.isFinite(Number(budget)) || Number(budget) < 100 || Number(budget) > 10000000) return "Budget should be between ৳100 and ৳10,000,000.";
   if (!deadline || Number.isNaN(Date.parse(deadline))) return "Please choose a deadline.";
-  if (!deliverables?.trim()) return "Please write what the freelancer must deliver.";
+  if (typeof deliverables !== "string" || !deliverables.trim() || deliverables.trim().length > 1000) return "Please write what the freelancer must deliver.";
   return null;
 }
 
@@ -289,6 +343,9 @@ app.delete("/api/tasks/:id", requireAuth, requireRole("client", "admin"), async 
   }
   if (req.user.role === "client" && task.acceptedProposalId) {
     return res.status(400).json({ message: "This task has an accepted proposal, so it cannot be deleted." });
+  }
+  if (store.findOne("payments", (pay) => pay.taskId === task.id && ["paid", "released"].includes(pay.status))) {
+    return res.status(400).json({ message: "This task has a completed payment, so it cannot be deleted." });
   }
   for (const p of store.find("proposals", (p) => p.taskId === task.id)) await store.remove("proposals", p.id);
   await store.remove("tasks", task.id);
@@ -363,9 +420,9 @@ app.post("/api/tasks/:id/proposals", requireAuth, requireRole("freelancer"), asy
   if (task.clientId === req.user.id) return res.status(400).json({ message: "You cannot submit a proposal to your own task." });
   if (task.status !== "Open") return res.status(400).json({ message: "This task is not open for proposals anymore." });
   const { proposedBudget, estimatedDays, coverNote } = req.body || {};
-  if (!Number.isFinite(Number(proposedBudget)) || Number(proposedBudget) < 100) return res.status(400).json({ message: "Proposed budget should be at least ৳100." });
-  if (!Number.isFinite(Number(estimatedDays)) || Number(estimatedDays) < 1) return res.status(400).json({ message: "Please write how many days you need." });
-  if (!coverNote?.trim() || coverNote.trim().length < 20) return res.status(400).json({ message: "Please write a cover note of at least 20 characters." });
+  if (!Number.isFinite(Number(proposedBudget)) || Number(proposedBudget) < 100 || Number(proposedBudget) > 10000000) return res.status(400).json({ message: "Proposed budget should be between ৳100 and ৳10,000,000." });
+  if (!Number.isInteger(Number(estimatedDays)) || Number(estimatedDays) < 1 || Number(estimatedDays) > 365) return res.status(400).json({ message: "Please write how many days you need (1 to 365)." });
+  if (typeof coverNote !== "string" || coverNote.trim().length < 20 || coverNote.trim().length > 2000) return res.status(400).json({ message: "Please write a cover note of 20 to 2000 characters." });
   const existing = store.findOne("proposals", (p) => p.taskId === task.id && p.freelancerId === req.user.id && p.status === "Pending");
   if (existing) return res.status(409).json({ message: "You already sent a proposal for this task." });
   const proposal = {
@@ -384,6 +441,7 @@ app.patch("/api/proposals/:id/accept", requireAuth, requireRole("client"), async
   const task = store.byId("tasks", proposal.taskId);
   if (!task || task.clientId !== req.user.id) return res.status(403).json({ message: "This is not your task." });
   if (proposal.status !== "Pending") return res.status(400).json({ message: "Only a pending proposal can be accepted." });
+  if (task.acceptedProposalId || task.status !== "Open") return res.status(400).json({ message: "Another proposal is already accepted for this task." });
   await store.update("proposals", proposal.id, { status: "Accepted" });
   for (const other of store.find("proposals", (p) => p.taskId === task.id && p.id !== proposal.id && p.status === "Pending")) {
     await store.update("proposals", other.id, { status: "Rejected" });
@@ -454,9 +512,10 @@ app.post("/api/freelancer/tasks/:id/submit", requireAuth, requireRole("freelance
   if (!proposal || proposal.freelancerId !== req.user.id) return res.status(403).json({ message: "This is not your active project." });
   const payment = store.findOne("payments", (p) => p.proposalId === proposal.id && p.status === "paid");
   if (!payment) return res.status(400).json({ message: "The client has not completed payment yet, so work cannot be submitted." });
+  if (task.status !== "In Progress" || task.submission?.approvedAt) return res.status(400).json({ message: "This task is not waiting for a submission." });
   const { link, message } = req.body || {};
-  if (!link?.trim() || !/^https?:\/\//.test(link.trim())) return res.status(400).json({ message: "Please give a valid submission link starting with http." });
-  if (!message?.trim()) return res.status(400).json({ message: "Please write a short message with your submission." });
+  if (!isSafeUrl(typeof link === "string" ? link.trim() : "")) return res.status(400).json({ message: "Please give a valid submission link starting with http:// or https://." });
+  if (typeof message !== "string" || !message.trim() || message.trim().length > 1000) return res.status(400).json({ message: "Please write a short message with your submission." });
   const updated = await store.update("tasks", task.id, {
     submission: { link: link.trim(), message: message.trim(), submittedAt: now(), approvedAt: null },
   });
@@ -472,8 +531,37 @@ app.get("/api/freelancer/earnings", requireAuth, requireRole("freelancer"), (req
 });
 
 // ---------- payments ----------
+// Stripe calls this directly (no login cookie). The signature proves the
+// event really came from Stripe; without STRIPE_WEBHOOK_SECRET it stays off
+// and the success-page verification above is used instead.
+async function stripeWebhook(req, res) {
+  if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) {
+    return res.status(501).json({ message: "Stripe webhook is not configured." });
+  }
+  let event;
+  try {
+    event = stripe.webhooks.constructEvent(req.body, req.headers["stripe-signature"], process.env.STRIPE_WEBHOOK_SECRET);
+  } catch {
+    return res.status(400).json({ message: "Invalid Stripe signature." });
+  }
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object;
+    const payment = store.byId("payments", session.metadata?.paymentId || "");
+    if (payment && session.payment_status === "paid" &&
+        session.amount_total === Math.round(payment.amount * 100) && session.currency === "bdt") {
+      await markPaymentPaid(payment);
+    }
+  }
+  return res.json({ received: true });
+}
+
 async function markPaymentPaid(payment) {
   if (payment.status !== "pending") return payment;
+  const alreadyPaid = store.findOne("payments", (pay) => pay.proposalId === payment.proposalId && pay.id !== payment.id && ["paid", "released"].includes(pay.status));
+  if (alreadyPaid) {
+    await store.update("payments", payment.id, { status: "cancelled" });
+    return alreadyPaid;
+  }
   const updated = await store.update("payments", payment.id, { status: "paid", paidAt: now() });
   const task = store.byId("tasks", payment.taskId);
   if (task && task.status === "Open") await store.update("tasks", task.id, { status: "In Progress" });
@@ -490,12 +578,17 @@ app.post("/api/payments/checkout/:proposalId", requireAuth, requireRole("client"
   const existing = store.findOne("payments", (p) => p.proposalId === proposal.id && ["paid", "released"].includes(p.status));
   if (existing) return res.status(400).json({ message: "Payment for this task is already completed." });
 
-  const payment = {
-    id: id(), taskId: task.id, proposalId: proposal.id, clientId: req.user.id,
-    freelancerId: proposal.freelancerId, amount: proposal.proposedBudget,
-    status: "pending", mode: stripe ? "stripe" : "local-test", createdAt: now(),
-  };
-  await store.insert("payments", payment);
+  // Reuse an existing pending payment instead of creating duplicates when
+  // the client clicks Pay more than once.
+  let payment = store.findOne("payments", (pay) => pay.proposalId === proposal.id && pay.status === "pending");
+  if (!payment) {
+    payment = {
+      id: id(), taskId: task.id, proposalId: proposal.id, clientId: req.user.id,
+      freelancerId: proposal.freelancerId, amount: proposal.proposedBudget,
+      status: "pending", mode: stripe ? "stripe" : "local-test", createdAt: now(),
+    };
+    await store.insert("payments", payment);
+  }
 
   if (stripe) {
     const session = await stripe.checkout.sessions.create({
@@ -532,8 +625,11 @@ app.get("/api/payments/verify", requireAuth, requireRole("client"), async (req, 
   if (!stripe) return res.status(400).json({ message: "Stripe is not configured on the server." });
   const session = await stripe.checkout.sessions.retrieve(req.query.session_id);
   if (session.payment_status !== "paid") return res.status(400).json({ message: "Payment is not completed yet." });
-  const payment = store.byId("payments", session.metadata.paymentId);
+  const payment = store.byId("payments", session.metadata?.paymentId || "");
   if (!payment || payment.clientId !== req.user.id) return res.status(404).json({ message: "Payment record not found." });
+  if (session.amount_total !== Math.round(payment.amount * 100) || session.currency !== "bdt") {
+    return res.status(400).json({ message: "Payment amount does not match this task." });
+  }
   await markPaymentPaid(payment);
   res.json({ message: "Payment confirmed through Stripe. The freelancer can start work now." });
 });
@@ -609,8 +705,14 @@ app.get("/api/admin/transactions", requireAuth, requireRole("admin"), (req, res)
 app.use("/api", (req, res) => res.status(404).json({ message: "API route not found." }));
 // eslint-disable-next-line no-unused-vars
 app.use((err, req, res, next) => {
+  if (err?.type === "entity.parse.failed" || err?.type === "entity.too.large") {
+    return res.status(400).json({ message: "Request data is not valid." });
+  }
+  if (err?.message === "Origin not allowed by CORS.") {
+    return res.status(403).json({ message: "Request origin is not allowed." });
+  }
   console.error(err);
-  res.status(500).json({ message: "Something went wrong on the server. Please try again." });
+  return res.status(500).json({ message: "Something went wrong on the server. Please try again." });
 });
 
 export async function start(port = process.env.PORT || 5000) {
