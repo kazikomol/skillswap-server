@@ -3,7 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { MongoClient } from "mongodb";
 
-const COLLECTIONS = ["users", "tasks", "proposals", "payments", "notifications"];
+const COLLECTIONS = ["users", "tasks", "proposals", "payments", "notifications", "reviews"];
 const dataDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "data");
 const dataFile = path.join(dataDir, "db.json");
 
