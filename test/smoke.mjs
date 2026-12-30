@@ -137,9 +137,9 @@ try {
   check("cannot submit work before payment", earlySubmit.status === 400);
 
   const checkout = await call("POST", `/payments/checkout/${proposal.data.proposal.id}`, { token: client.data.token });
-  check("local test checkout created (no Stripe key)", checkout.data.mode === "local-test" && checkout.data.paymentId);
+  check("local test checkout created (no Stripe key)", checkout.data.mode === "local-test" && checkout.data.paymentId && checkout.data.checkoutUrl.includes("/payment/checkout"));
   const pay = await call("POST", `/payments/local-confirm/${checkout.data.paymentId}`, { token: client.data.token });
-  check("payment confirmed", pay.status === 200);
+  check("payment confirmed with success-page details", pay.status === 200 && pay.data.payment.taskTitle && pay.data.payment.amount === 45 && pay.data.payment.freelancerName);
 
   const payAgain = await call("POST", `/payments/checkout/${proposal.data.proposal.id}`, { token: client.data.token });
   check("double payment blocked after payment completed", payAgain.status === 400);

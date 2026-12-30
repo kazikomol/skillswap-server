@@ -649,6 +649,16 @@ async function markPaymentPaid(payment) {
   return updated;
 }
 
+
+function paymentDetails(payment) {
+  return {
+    id: payment.id, amount: payment.amount, status: payment.status, mode: payment.mode,
+    taskTitle: store.byId("tasks", payment.taskId)?.title,
+    freelancerName: store.byId("users", payment.freelancerId)?.name,
+    clientName: store.byId("users", payment.clientId)?.name,
+  };
+}
+
 app.post("/api/payments/checkout/:proposalId", requireAuth, requireRole("client"), async (req, res) => {
   const proposal = store.byId("proposals", req.params.proposalId);
   if (!proposal) return res.status(404).json({ message: "Proposal not found." });
@@ -681,8 +691,8 @@ app.post("/api/payments/checkout/:proposalId", requireAuth, requireRole("client"
         },
         quantity: 1,
       }],
-      success_url: `${CLIENT_URL}/dashboard/client?payment=success&session_id={CHECKOUT_SESSION_ID}`,
-      cancel_url: `${CLIENT_URL}/dashboard/client?payment=cancelled`,
+      success_url: `${CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${CLIENT_URL}/payment/checkout?cancelled=1&proposalId=${proposal.id}`,
       metadata: { paymentId: payment.id },
     });
     await store.update("payments", payment.id, { stripeSessionId: session.id });
@@ -690,29 +700,37 @@ app.post("/api/payments/checkout/:proposalId", requireAuth, requireRole("client"
   }
 
   // No Stripe key yet: local test checkout, clearly labelled in the UI.
-  res.json({ checkoutUrl: `${CLIENT_URL}/dashboard/client?localPayment=${payment.id}`, mode: "local-test", paymentId: payment.id });
+  res.json({ checkoutUrl: `${CLIENT_URL}/payment/checkout?localPayment=${payment.id}`, mode: "local-test", paymentId: payment.id });
 });
 
 app.post("/api/payments/local-confirm/:paymentId", requireAuth, requireRole("client"), async (req, res) => {
   if (stripe) return res.status(400).json({ message: "Stripe is configured; please pay through Stripe Checkout." });
   const payment = store.byId("payments", req.params.paymentId);
   if (!payment || payment.clientId !== req.user.id) return res.status(404).json({ message: "Payment not found." });
-  await markPaymentPaid(payment);
-  res.json({ message: "Local test payment confirmed. The freelancer can start work now." });
+  const updated = await markPaymentPaid(payment);
+  res.json({ message: "Local test payment confirmed. The freelancer can start work now.", payment: paymentDetails(updated) });
 });
 
-app.get("/api/payments/verify", requireAuth, requireRole("client"), async (req, res) => {
+async function confirmStripeSession(req, res) {
   if (!stripe) return res.status(400).json({ message: "Stripe is not configured on the server." });
-  const session = await stripe.checkout.sessions.retrieve(req.query.session_id);
+  const sessionId = req.body?.session_id || req.body?.sessionId || req.query.session_id;
+  if (typeof sessionId !== "string" || !sessionId) return res.status(400).json({ message: "Missing Stripe session id." });
+  const session = await stripe.checkout.sessions.retrieve(sessionId);
   if (session.payment_status !== "paid") return res.status(400).json({ message: "Payment is not completed yet." });
   const payment = store.byId("payments", session.metadata?.paymentId || "");
   if (!payment || payment.clientId !== req.user.id) return res.status(404).json({ message: "Payment record not found." });
   if (session.amount_total !== Math.round(payment.amount * 100) || session.currency !== "usd") {
     return res.status(400).json({ message: "Payment amount does not match this task." });
   }
-  await markPaymentPaid(payment);
-  res.json({ message: "Payment confirmed through Stripe. The freelancer can start work now." });
-});
+  const updated = await markPaymentPaid(payment);
+  return res.json({ message: "Payment confirmed through Stripe. The freelancer can start work now.", payment: paymentDetails(updated) });
+}
+
+// Assignment endpoint: verify the Stripe session on the server before
+// the payment is saved as paid. /api/payments/verify is kept as an alias.
+app.post("/api/confirm-session", requireAuth, requireRole("client"), confirmStripeSession);
+app.post("/api/payments/confirm-session", requireAuth, requireRole("client"), confirmStripeSession);
+app.get("/api/payments/verify", requireAuth, requireRole("client"), confirmStripeSession);
 
 // ---------- notifications ----------
 app.get("/api/notifications", requireAuth, (req, res) => {
