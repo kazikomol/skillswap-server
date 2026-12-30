@@ -56,6 +56,7 @@ Copy `.env.example` to `.env` and fill in the values. Never commit `.env`.
 | `MONGODB_URI` | Atlas connection string for the `skillswap` database |
 | `MONGODB_DB` | Database name, `skillswap` |
 | `STRIPE_SECRET_KEY` | Stripe secret key (test key first). Without it, a clearly labelled local test checkout is used so the flow can be tested offline |
+| `STRIPE_WEBHOOK_SECRET` | Optional. Signing secret for the Stripe webhook endpoint |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Enables Google login when both are set |
 
 ## MongoDB Atlas setup (one time)
@@ -91,18 +92,39 @@ not reuse another project's database.
    payment. The server verifies the Checkout session before marking a payment
    as paid.
 4. Test with Stripe's test card `4242 4242 4242 4242`, any future date and any CVC.
+5. Optional but recommended: in Stripe, add a webhook endpoint
+   `SERVER_URL/api/payments/webhook` for the `checkout.session.completed`
+   event and put its signing secret in `.env` as `STRIPE_WEBHOOK_SECRET`.
+   The server verifies the signature before marking any payment as paid.
 
 Without a key, payment uses a local test checkout page that is clearly labelled
 as simulated. It never pretends to be real Stripe.
 
 ## Google login setup (one time)
 
-1. In Google Cloud Console, create an OAuth client (Web application).
-2. Add the authorised redirect URI:
-   `SERVER_URL/api/auth/google/callback` (locally:
-   `http://localhost:5000/api/auth/google/callback`).
-3. Put the client ID and secret in `.env`. The Google button then works for real;
-   before that it shows an honest "not configured yet" message.
+Use your own Google account, in your own browser. Never send the client secret
+to anyone or commit it to GitHub.
+
+1. Open Google Cloud Console and create or select a project for SkillSwap.
+2. Go to **APIs & Services → OAuth consent screen**: choose External, fill the
+   app name (SkillSwap) and your support email, and save. While the app is in
+   testing mode, add your own Google email as a test user.
+3. Go to **APIs & Services → Credentials → Create credentials → OAuth client
+   ID**, application type **Web application**.
+4. Authorised JavaScript origin: your client site URL
+   (locally `http://localhost:3000`).
+5. Authorised redirect URI: `SERVER_URL/api/auth/google/callback`
+   (locally `http://localhost:5000/api/auth/google/callback`; after deployment
+   use the real server URL, for example
+   `https://skillswap-server.onrender.com/api/auth/google/callback`).
+6. Copy the client ID and client secret into the server `.env` as
+   `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, restart the server, and test
+   the Google button. Before that it shows an honest "not configured yet"
+   message and never fakes a login.
+
+New Google users become Client or Freelancer only — the role chosen on the
+register page is carried through the OAuth state, an existing account keeps
+its own role, and Google can never create an admin. Blocked users are denied.
 
 ## Seeded accounts
 
@@ -128,9 +150,12 @@ Created by the seed script for testing. Change passwords before real use.
 npm test
 ```
 
-Runs an API smoke test on a test port with fresh starter data and walks through
-the full flow: register, propose, accept, pay, submit work, approve, earnings,
-notifications, admin block/unblock and role protection.
+Runs 40 API smoke checks on a test port with fresh starter data: the full
+flow (register, propose, accept, pay, submit work, approve, earnings,
+notifications, admin block/unblock) plus security checks (unauthenticated and
+wrong-role access, editing another client's task, injection-style query
+params, cross-origin CSRF attempt, unsafe URLs, double payment, blocked
+login, httpOnly cookie with no token in the response body).
 
 ## Deployment notes
 
@@ -138,3 +163,33 @@ notifications, admin block/unblock and role protection.
 - Set every environment variable in the host's dashboard, with `CLIENT_URL`
   pointing to the deployed client and `NODE_ENV=production`.
 - Run `npm run seed` once against Atlas before the first real demo.
+
+## Security
+
+Implemented in code (this is a checklist, not a claim of being "100% secure"):
+
+- Passwords hashed with bcrypt; JWT (HS256, 7 days) only in an httpOnly
+  cookie — never in localStorage or the response body. Production cookie is
+  `Secure; SameSite=None` for the separate client/server domains, localhost
+  uses `SameSite=Lax`. Logout clears the cookie with the same flags.
+  `JWT_SECRET` must be a long random value in production or the server
+  refuses to start.
+- Strict CORS: only `CLIENT_URL` (plus localhost outside production) may call
+  the API with credentials. Mutating requests from a foreign `Origin` are
+  rejected (CSRF guard), on top of the SameSite cookie.
+- Helmet headers, `x-powered-by` off, JSON body size limit, rate limiting on
+  the API and stricter limits on login/register.
+- Input validation on every endpoint: types, length caps, budget/day ranges,
+  category allow-list, http/https-only photo and submission URLs, and
+  search/filter query params accepted only as plain strings.
+- Role middleware plus ownership checks on tasks, proposals, payments,
+  notifications and dashboards; blocked users cannot log in or use the API.
+- Payment state machine: accept before pay, pay before submit, submit before
+  approve, no double payment, paid tasks cannot be deleted. Stripe session
+  amount/currency are verified, and the optional webhook verifies Stripe's
+  signature.
+- Generic login/register error messages, generic 500 responses without stack
+  traces, secrets only in `.env` (gitignored) with `.env.example` as a guide.
+
+Still depends on deployment: real `JWT_SECRET`, Atlas network access rules,
+Stripe/Google keys, HTTPS on both domains, and changing seeded passwords.
