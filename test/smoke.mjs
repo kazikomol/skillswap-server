@@ -1,0 +1,136 @@
+// API smoke test: starts the server on a test port with a fresh data
+// file, then walks through the full client -> freelancer flow.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const dataFile = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "data", "db.json");
+if (fs.existsSync(dataFile)) fs.rmSync(dataFile);
+
+const { start } = await import("../src/app.js");
+const server = await start(5055);
+const BASE = "http://localhost:5055/api";
+
+let passed = 0;
+function check(name, condition, extra = "") {
+  if (!condition) throw new Error(`FAILED: ${name} ${extra}`);
+  passed += 1;
+  console.log(`ok ${passed} - ${name}`);
+}
+
+async function call(method, url, { token, body } = {}) {
+  const res = await fetch(BASE + url, {
+    method,
+    headers: { "Content-Type": "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, data: await res.json().catch(() => ({})) };
+}
+
+try {
+  const health = await call("GET", "/health");
+  check("health check", health.data.ok === true);
+
+  const featured = await call("GET", "/tasks/featured");
+  check("featured shows 6 open tasks", featured.data.tasks.length === 6);
+
+  const browse = await call("GET", "/tasks?page=2");
+  check("browse page 2 has remaining tasks (9 per page)", browse.data.tasks.length === 5 && browse.data.total === 14);
+
+  const search = await call("GET", "/tasks?search=logo");
+  check("search by title", search.data.tasks.every((t) => t.title.toLowerCase().includes("logo")) && search.data.total >= 1);
+
+  const filtered = await call("GET", "/tasks?category=Design&sort=budget-high");
+  check("category filter + budget sort", filtered.data.tasks.every((t) => t.category === "Design") &&
+    filtered.data.tasks[0].budget >= filtered.data.tasks.at(-1).budget);
+
+  const top = await call("GET", "/freelancers/top");
+  check("top freelancers from earnings", top.data.freelancers.length === 6 && top.data.freelancers[0].totalEarnings >= top.data.freelancers[1].totalEarnings);
+
+  const stamp = Date.now();
+  const client = await call("POST", "/auth/register", { body: { name: "Test Client", email: `client${stamp}@test.local`, password: "secret123", role: "client" } });
+  check("register client", client.status === 201);
+  const freelancer = await call("POST", "/auth/register", { body: { name: "Test Freelancer", email: `free${stamp}@test.local`, password: "secret123", role: "freelancer", skills: ["React"] } });
+  check("register freelancer", freelancer.status === 201);
+  const freelancer2 = await call("POST", "/auth/register", { body: { name: "Second Freelancer", email: `free2${stamp}@test.local`, password: "secret123", role: "freelancer" } });
+  const admin = await call("POST", "/auth/login", { body: { email: "admin@skillswap.local", password: "Admin@12345" } });
+  check("admin login", admin.status === 200 && admin.data.user.role === "admin");
+
+  const noAuth = await call("GET", `/tasks/${featured.data.tasks[0].id}`);
+  check("task details needs login", noAuth.status === 401);
+
+  const roleDenied = await call("GET", "/admin/overview", { token: freelancer.data.token });
+  check("freelancer cannot use admin API", roleDenied.status === 403);
+
+  const created = await call("POST", "/tasks", {
+    token: client.data.token,
+    body: { title: "Test task for smoke check", category: "Development", description: "A long enough description for the smoke test task creation flow.", budget: 5000, deadline: new Date(Date.now() + 5 * 864e5).toISOString(), deliverables: "Working page" },
+  });
+  check("client creates task (Open)", created.status === 201 && created.data.task.status === "Open");
+  const taskId = created.data.task.id;
+
+  const ownProposal = await call("POST", `/tasks/${taskId}/proposals`, {
+    token: client.data.token, body: { proposedBudget: 4000, estimatedDays: 3, coverNote: "Trying to propose on my own task here." },
+  });
+  check("client cannot propose (role + own task rule)", ownProposal.status === 403);
+
+  const proposal = await call("POST", `/tasks/${taskId}/proposals`, {
+    token: freelancer.data.token, body: { proposedBudget: 4500, estimatedDays: 3, coverNote: "I can do this work properly and deliver on time." },
+  });
+  check("freelancer submits proposal", proposal.status === 201);
+  const proposal2 = await call("POST", `/tasks/${taskId}/proposals`, {
+    token: freelancer2.data.token, body: { proposedBudget: 4200, estimatedDays: 4, coverNote: "I am also interested in this task, please consider me." },
+  });
+  check("second proposal submitted", proposal2.status === 201);
+
+  const clientNotes = await call("GET", "/notifications", { token: client.data.token });
+  check("client notified about proposals", clientNotes.data.unread >= 2);
+  const markRead = await call("PATCH", `/notifications/${clientNotes.data.notifications[0].id}/read`, { token: client.data.token });
+  check("notification mark read", markRead.status === 200);
+
+  const accept = await call("PATCH", `/proposals/${proposal.data.proposal.id}/accept`, { token: client.data.token });
+  check("client accepts proposal", accept.status === 200);
+  const proposals2 = await call("GET", "/freelancer/proposals", { token: freelancer2.data.token });
+  check("other pending proposal auto-rejected", proposals2.data.proposals[0].status === "Rejected");
+
+  const deleteBlocked = await call("DELETE", `/tasks/${taskId}`, { token: client.data.token });
+  check("task with accepted proposal cannot be deleted", deleteBlocked.status === 400);
+
+  const earlySubmit = await call("POST", `/freelancer/tasks/${taskId}/submit`, {
+    token: freelancer.data.token, body: { link: "https://example.com/work", message: "Done early" },
+  });
+  check("cannot submit work before payment", earlySubmit.status === 400);
+
+  const checkout = await call("POST", `/payments/checkout/${proposal.data.proposal.id}`, { token: client.data.token });
+  check("local test checkout created (no Stripe key)", checkout.data.mode === "local-test" && checkout.data.paymentId);
+  const pay = await call("POST", `/payments/local-confirm/${checkout.data.paymentId}`, { token: client.data.token });
+  check("payment confirmed", pay.status === 200);
+
+  const submit = await call("POST", `/freelancer/tasks/${taskId}/submit`, {
+    token: freelancer.data.token, body: { link: "https://example.com/final-work", message: "Final work is ready, please check." },
+  });
+  check("freelancer submits work", submit.status === 200);
+
+  const approve = await call("POST", `/client/tasks/${taskId}/approve`, { token: client.data.token });
+  check("client approves work", approve.status === 200 && approve.data.task.status === "Completed");
+
+  const earnings = await call("GET", "/freelancer/earnings", { token: freelancer.data.token });
+  check("earnings released to freelancer", earnings.data.totalEarnings === 4500);
+
+  const freelancerNotes = await call("GET", "/notifications", { token: freelancer.data.token });
+  check("freelancer notified (accepted/payment/released)", freelancerNotes.data.notifications.length >= 3);
+
+  const block = await call("PATCH", `/admin/users/${freelancer2.data.user.id}/status`, { token: admin.data.token, body: { status: "blocked" } });
+  check("admin blocks user", block.status === 200);
+  const blockedLogin = await call("POST", "/auth/login", { body: { email: `free2${stamp}@test.local`, password: "secret123" } });
+  check("blocked user cannot log in", blockedLogin.status === 403);
+  const unblock = await call("PATCH", `/admin/users/${freelancer2.data.user.id}/status`, { token: admin.data.token, body: { status: "active" } });
+  check("admin unblocks user", unblock.status === 200);
+
+  const adminDelete = await call("DELETE", `/tasks/${taskId}`, { token: admin.data.token });
+  check("admin can delete task", adminDelete.status === 200);
+
+  console.log(`\nAll ${passed} smoke checks passed.`);
+} finally {
+  server.close();
+}
