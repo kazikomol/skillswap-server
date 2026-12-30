@@ -1,6 +1,6 @@
 # SkillSwap — Freelance Micro-Task Platform (Server)
 
-Express API for SkillSwap. It handles authentication, tasks, proposals, Stripe
+Node.js + Express API for SkillSwap. The separate client repo is a Next.js website. It handles authentication, tasks, proposals, Stripe
 payments, notifications and the three role dashboards (client, freelancer, admin).
 
 **Live API link:** _add the deployed link here after deployment_

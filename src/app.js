@@ -11,7 +11,7 @@ import { seedIfEmpty } from "./seed.js";
 
 const CATEGORIES = ["Development", "Design", "Writing", "Marketing", "Video Editing", "Data Entry"];
 const JWT_SECRET = process.env.JWT_SECRET || "skillswap-local-dev-secret-change-me";
-const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:5173";
+const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 
 export const app = express();
@@ -19,7 +19,7 @@ app.use(helmet());
 app.use(express.json({ limit: "1mb" }));
 app.use(
   cors({
-    origin: [CLIENT_URL, "http://localhost:5173", "http://127.0.0.1:5173"],
+    origin: [CLIENT_URL, "http://localhost:3000", "http://127.0.0.1:3000"],
     credentials: true,
   })
 );
