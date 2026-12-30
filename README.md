@@ -193,3 +193,5 @@ Implemented in code (this is a checklist, not a claim of being "100% secure"):
 
 Still depends on deployment: real `JWT_SECRET`, Atlas network access rules,
 Stripe/Google keys, HTTPS on both domains, and changing seeded passwords.
+#   s k i l l s w a p - s e r v e r  
+ 
