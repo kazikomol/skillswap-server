@@ -53,6 +53,10 @@ try {
   const top = await call("GET", "/freelancers/top");
   check("top freelancers from earnings", top.data.freelancers.length === 6 && top.data.freelancers[0].totalEarnings >= top.data.freelancers[1].totalEarnings);
 
+  const freelancers = await call("GET", "/freelancers");
+  check("browse freelancers with rating and hourly rate", freelancers.data.freelancers.length >= 6 && freelancers.data.freelancers[0].rating > 0 && freelancers.data.freelancers[0].hourlyRate > 0);
+  const profile = await call("GET", `/freelancers/${freelancers.data.freelancers[0].id}`);
+  check("freelancer public profile has reviews", profile.status === 200 && profile.data.reviews.length >= 1 && profile.data.freelancer.finishedJobs >= 1);
   const injection = await call("GET", "/tasks?search[$gt]=&category[$ne]=x");
   check("injection-style query params are ignored safely", injection.status === 200 && Array.isArray(injection.data.tasks));
 
@@ -152,6 +156,14 @@ try {
   const approve = await call("POST", `/client/tasks/${taskId}/approve`, { token: client.data.token });
   check("client approves work", approve.status === 200 && approve.data.task.status === "Completed");
 
+  const review = await call("POST", `/tasks/${taskId}/reviews`, { token: client.data.token, body: { rating: 5, comment: "Great work, delivered exactly as promised." } });
+  check("client reviews freelancer after completion", review.status === 201);
+  const reviewAgain = await call("POST", `/tasks/${taskId}/reviews`, { token: client.data.token, body: { rating: 4, comment: "Trying to review the same task twice." } });
+  check("duplicate review blocked", reviewAgain.status === 409);
+  const mine = await call("GET", "/freelancer/proposals?freelancerEmail=mine", { token: freelancer.data.token });
+  check("my proposals supports freelancerEmail=mine", mine.status === 200 && mine.data.proposals.length >= 1);
+  const profileEdit = await call("PATCH", "/profile", { token: freelancer.data.token, body: { name: "Test Freelancer", photoURL: "", skills: ["React", "Next.js"], bio: "I build small web apps.", hourlyRate: 18 } });
+  check("freelancer edits profile bio and hourly rate", profileEdit.status === 200 && profileEdit.data.user.hourlyRate === 18);
   const earnings = await call("GET", "/freelancer/earnings", { token: freelancer.data.token });
   check("earnings released to freelancer", earnings.data.totalEarnings === 45);
 
@@ -165,6 +177,10 @@ try {
   const unblock = await call("PATCH", `/admin/users/${freelancer2.data.user.id}/status`, { token: admin.data.token, body: { status: "active" } });
   check("admin unblocks user", unblock.status === 200);
 
+  const adminOverview = await call("GET", "/admin/overview", { token: admin.data.token });
+  check("admin stats include active tasks and revenue", typeof adminOverview.data.stats.activeTasks === "number" && adminOverview.data.stats.totalRevenue > 0);
+  const transactions = await call("GET", "/admin/transactions", { token: admin.data.token });
+  check("transactions include client and freelancer emails", transactions.data.transactions.some((t) => t.clientEmail && t.freelancerEmail));
   const adminDeletePaid = await call("DELETE", `/tasks/${taskId}`, { token: admin.data.token });
   check("paid task cannot be deleted (payment record protected)", adminDeletePaid.status === 400);
   const adminDelete = await call("DELETE", `/tasks/${featured.data.tasks[0].id}`, { token: admin.data.token });

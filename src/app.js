@@ -130,6 +130,21 @@ const isSafeUrl = (v) => {
 const cleanText = (v, max) => (typeof v === "string" ? v.trim().slice(0, max) : "");
 const queryText = (v, max = 100) => (typeof v === "string" ? v.slice(0, max) : "");
 
+
+function freelancerSummary(user) {
+  const reviews = store.find("reviews", (r) => r.revieweeId === user.id);
+  const finishedJobs = store.find("tasks", (t) => t.status === "Completed" &&
+    store.byId("proposals", t.acceptedProposalId || "")?.freelancerId === user.id).length;
+  const totalEarnings = store.find("payments", (pay) => pay.freelancerId === user.id && pay.status === "released")
+    .reduce((sum, pay) => sum + pay.amount, 0);
+  return {
+    id: user.id, name: user.name, email: user.email, photoURL: user.photoURL || "",
+    skills: user.skills || [], bio: user.bio || "", hourlyRate: user.hourlyRate || 0,
+    rating: reviews.length ? Math.round((reviews.reduce((sum, r) => sum + r.rating, 0) / reviews.length) * 10) / 10 : 0,
+    reviewCount: reviews.length, finishedJobs, totalEarnings,
+  };
+}
+
 // ---------- health ----------
 app.get("/api/health", (req, res) => {
   res.json({ ok: true, service: "skillswap-server", database: store.mode, stripe: stripe ? "configured" : "local-test-checkout" });
@@ -279,15 +294,69 @@ app.get("/api/tasks", (req, res) => {
 });
 
 app.get("/api/freelancers/top", (req, res) => {
-  const earnings = {};
-  for (const p of store.find("payments", (p) => p.status === "released")) {
-    earnings[p.freelancerId] = (earnings[p.freelancerId] || 0) + p.amount;
-  }
   const freelancers = store.find("users", (u) => u.role === "freelancer" && u.status === "active")
-    .map((u) => ({ id: u.id, name: u.name, photoURL: u.photoURL, skills: u.skills || [], totalEarnings: earnings[u.id] || 0 }))
-    .sort((a, b) => b.totalEarnings - a.totalEarnings)
+    .map(freelancerSummary)
+    .sort((a, b) => b.totalEarnings - a.totalEarnings || b.rating - a.rating)
     .slice(0, 6);
   res.json({ freelancers });
+});
+
+app.get("/api/freelancers", (req, res) => {
+  const search = queryText(req.query.search).toLowerCase();
+  let freelancers = store.find("users", (u) => u.role === "freelancer" && u.status === "active").map(freelancerSummary);
+  if (search) freelancers = freelancers.filter((f) => f.name.toLowerCase().includes(search) || f.skills.join(" ").toLowerCase().includes(search));
+  freelancers.sort((a, b) => b.rating - a.rating || b.finishedJobs - a.finishedJobs);
+  res.json({ freelancers });
+});
+
+app.get("/api/freelancers/:id", (req, res) => {
+  const user = store.byId("users", req.params.id);
+  if (!user || user.role !== "freelancer" || user.status === "blocked") return res.status(404).json({ message: "Freelancer not found." });
+  const reviews = store.find("reviews", (r) => r.revieweeId === user.id)
+    .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
+    .map((r) => ({ ...r, reviewerName: store.byId("users", r.reviewerId)?.name || "Client", taskTitle: store.byId("tasks", r.taskId)?.title }));
+  res.json({ freelancer: freelancerSummary(user), reviews });
+});
+
+// Edit own profile. Freelancers also set skills, bio and hourly rate (USD).
+app.patch("/api/profile", requireAuth, async (req, res) => {
+  const { name, photoURL, skills, bio, hourlyRate } = req.body || {};
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 80) return res.status(400).json({ message: "Please write your name." });
+  if (photoURL && !isSafeUrl(photoURL)) return res.status(400).json({ message: "Photo URL must start with http:// or https://." });
+  const changes = { name: name.trim(), photoURL: typeof photoURL === "string" ? photoURL.trim() : req.user.photoURL || "" };
+  if (req.user.role === "freelancer") {
+    if (typeof bio !== "string" || bio.trim().length > 600) return res.status(400).json({ message: "Bio should be 600 characters or less." });
+    if (!Number.isFinite(Number(hourlyRate)) || Number(hourlyRate) < 0 || Number(hourlyRate) > 500) return res.status(400).json({ message: "Hourly rate should be between $0 and $500 USD." });
+    changes.bio = bio.trim();
+    changes.hourlyRate = Number(hourlyRate);
+    changes.skills = Array.isArray(skills) ? skills.filter((x) => typeof x === "string").map((x) => x.trim().slice(0, 40)).filter(Boolean).slice(0, 8) : req.user.skills || [];
+  }
+  const updated = await store.update("users", req.user.id, changes);
+  res.json({ user: publicUser(updated), message: "Profile saved." });
+});
+
+// Client rates the freelancer after the task is completed/approved.
+app.post("/api/tasks/:id/reviews", requireAuth, requireRole("client"), async (req, res) => {
+  const task = store.byId("tasks", req.params.id);
+  if (!task || task.clientId !== req.user.id) return res.status(404).json({ message: "Task not found." });
+  if (task.status !== "Completed") return res.status(400).json({ message: "You can review after the work is approved and the task is completed." });
+  const proposal = store.byId("proposals", task.acceptedProposalId || "");
+  if (!proposal) return res.status(400).json({ message: "No accepted freelancer found for this task." });
+  const { rating, comment } = req.body || {};
+  if (!Number.isInteger(Number(rating)) || Number(rating) < 1 || Number(rating) > 5) return res.status(400).json({ message: "Please choose a star rating from 1 to 5." });
+  if (typeof comment !== "string" || comment.trim().length < 5 || comment.trim().length > 500) return res.status(400).json({ message: "Please write a short review (5 to 500 characters)." });
+  if (store.findOne("reviews", (r) => r.taskId === task.id && r.reviewerId === req.user.id)) {
+    return res.status(409).json({ message: "You already reviewed this task." });
+  }
+  const freelancer = store.byId("users", proposal.freelancerId);
+  const review = {
+    id: id(), taskId: task.id, reviewerId: req.user.id, revieweeId: proposal.freelancerId,
+    reviewer_email: req.user.email, reviewee_email: freelancer?.email || "",
+    rating: Number(rating), comment: comment.trim(), createdAt: now(), created_at: now(),
+  };
+  await store.insert("reviews", review);
+  await notify(proposal.freelancerId, "review-received", `${req.user.name} rated your work on "${task.title}" ${review.rating} star(s).`, task.id);
+  res.status(201).json({ review, message: "Review saved. Thank you." });
 });
 
 app.get("/api/tasks/:id", requireAuth, (req, res) => {
@@ -384,7 +453,8 @@ app.get("/api/client/proposals", requireAuth, requireRole("client"), (req, res) 
       const payment = store.findOne("payments", (pay) => pay.proposalId === p.id && pay.status !== "pending");
       return {
         ...p, taskTitle: task?.title, taskStatus: task?.status, submission: task?.submission || null,
-        freelancerName: freelancer?.name, freelancerSkills: freelancer?.skills || [],
+        freelancerId: p.freelancerId, freelancerName: freelancer?.name, freelancerSkills: freelancer?.skills || [],
+        hasReview: Boolean(store.findOne("reviews", (r) => r.taskId === p.taskId && r.reviewerId === req.user.id)),
         paymentStatus: payment?.status || null,
       };
     });
@@ -488,6 +558,10 @@ app.get("/api/freelancer/overview", requireAuth, requireRole("freelancer"), (req
 });
 
 app.get("/api/freelancer/proposals", requireAuth, requireRole("freelancer"), (req, res) => {
+  const freelancerEmail = queryText(req.query.freelancerEmail, 254);
+  if (freelancerEmail && freelancerEmail !== "mine" && freelancerEmail.toLowerCase() !== req.user.email) {
+    return res.status(403).json({ message: "You can only see your own proposals." });
+  }
   const proposals = store.find("proposals", (p) => p.freelancerId === req.user.id)
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
     .map((p) => ({ ...p, taskTitle: store.byId("tasks", p.taskId)?.title, taskStatus: store.byId("tasks", p.taskId)?.status }));
@@ -504,7 +578,10 @@ app.get("/api/freelancer/active-projects", requireAuth, requireRole("freelancer"
       task: task ? taskWithClient(task) : null, paymentStatus: payment?.status || null,
     };
   }).filter((p) => p.task);
-  res.json({ projects });
+  const completed = store.find("proposals", (p) => p.freelancerId === req.user.id && p.status === "Completed")
+    .map((p) => ({ proposalId: p.id, proposedBudget: p.proposedBudget, task: store.byId("tasks", p.taskId) ? taskWithClient(store.byId("tasks", p.taskId)) : null }))
+    .filter((p) => p.task);
+  res.json({ projects, completedProjects: completed });
 });
 
 app.post("/api/freelancer/tasks/:id/submit", requireAuth, requireRole("freelancer"), async (req, res) => {
@@ -519,6 +596,7 @@ app.post("/api/freelancer/tasks/:id/submit", requireAuth, requireRole("freelance
   if (!isSafeUrl(typeof link === "string" ? link.trim() : "")) return res.status(400).json({ message: "Please give a valid submission link starting with http:// or https://." });
   if (typeof message !== "string" || !message.trim() || message.trim().length > 1000) return res.status(400).json({ message: "Please write a short message with your submission." });
   const updated = await store.update("tasks", task.id, {
+    deliverable_url: link.trim(),
     submission: { link: link.trim(), message: message.trim(), submittedAt: now(), approvedAt: null },
   });
   await notify(task.clientId, "work-submitted", `${req.user.name} submitted work for "${task.title}". Please review it.`, task.id);
@@ -528,7 +606,7 @@ app.post("/api/freelancer/tasks/:id/submit", requireAuth, requireRole("freelance
 app.get("/api/freelancer/earnings", requireAuth, requireRole("freelancer"), (req, res) => {
   const payments = store.find("payments", (p) => p.freelancerId === req.user.id && ["paid", "released"].includes(p.status))
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt))
-    .map((p) => ({ ...p, taskTitle: store.byId("tasks", p.taskId)?.title }));
+    .map((p) => ({ ...p, taskTitle: store.byId("tasks", p.taskId)?.title, clientName: store.byId("users", p.clientId)?.name, completionDate: p.releasedAt || p.paidAt || p.createdAt }));
   res.json({ payments, totalEarnings: payments.filter((p) => p.status === "released").reduce((s, p) => s + p.amount, 0) });
 });
 
@@ -665,6 +743,7 @@ app.get("/api/admin/overview", requireAuth, requireRole("admin"), (req, res) => 
       totalUsers: store.all("users").length,
       totalTasks: store.all("tasks").length,
       totalPayments: payments.length,
+      activeTasks: store.find("tasks", (t) => t.status === "In Progress").length,
       totalRevenue: payments.reduce((sum, p) => sum + p.amount, 0),
     },
   });
@@ -698,8 +777,8 @@ app.get("/api/admin/transactions", requireAuth, requireRole("admin"), (req, res)
     .map((p) => ({
       ...p,
       taskTitle: store.byId("tasks", p.taskId)?.title,
-      clientName: store.byId("users", p.clientId)?.name,
-      freelancerName: store.byId("users", p.freelancerId)?.name,
+      clientName: store.byId("users", p.clientId)?.name, clientEmail: store.byId("users", p.clientId)?.email,
+      freelancerName: store.byId("users", p.freelancerId)?.name, freelancerEmail: store.byId("users", p.freelancerId)?.email,
     }));
   res.json({ transactions });
 });
