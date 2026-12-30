@@ -57,20 +57,24 @@ try {
   check("injection-style query params are ignored safely", injection.status === 200 && Array.isArray(injection.data.tasks));
 
   const stamp = Date.now();
-  const client = await call("POST", "/auth/register", { body: { name: "Test Client", email: `client${stamp}@test.local`, password: "secret123", role: "client" } });
+  const client = await call("POST", "/auth/register", { body: { name: "Test Client", email: `client${stamp}@test.local`, password: "Secret123", role: "client" } });
   check("register client", client.status === 201);
-  const freelancer = await call("POST", "/auth/register", { body: { name: "Test Freelancer", email: `free${stamp}@test.local`, password: "secret123", role: "freelancer", skills: ["React"] } });
+  const freelancer = await call("POST", "/auth/register", { body: { name: "Test Freelancer", email: `free${stamp}@test.local`, password: "Secret123", role: "freelancer", skills: ["React"] } });
   check("register freelancer", freelancer.status === 201);
-  const freelancer2 = await call("POST", "/auth/register", { body: { name: "Second Freelancer", email: `free2${stamp}@test.local`, password: "secret123", role: "freelancer" } });
+  const freelancer2 = await call("POST", "/auth/register", { body: { name: "Second Freelancer", email: `free2${stamp}@test.local`, password: "Secret123", role: "freelancer" } });
   const admin = await call("POST", "/auth/login", { body: { email: "admin@skillswap.local", password: "Admin@12345" } });
   check("admin login", admin.status === 200 && admin.data.user.role === "admin");
   check("login sets httpOnly cookie and returns no token in body",
     admin.data._setCookie.includes("HttpOnly") && admin.data._bodyHadToken === false);
-  const badPhoto = await call("POST", "/auth/register", { body: { name: "Bad Photo", email: `bad${stamp}@test.local`, password: "secret123", role: "client", photoURL: "javascript:alert(1)" } });
+  const weakPassword = await call("POST", "/auth/register", { body: { name: "Weak Password", email: `weak${stamp}@test.local`, password: "secret", role: "client" } });
+  check("password needs capital and lowercase letter", weakPassword.status === 400);
+  const otherCategory = await call("GET", "/tasks?category=Other");
+  check("Other category filter works", otherCategory.data.tasks.every((t) => t.category === "Other") && otherCategory.data.total >= 1);
+  const badPhoto = await call("POST", "/auth/register", { body: { name: "Bad Photo", email: `bad${stamp}@test.local`, password: "Secret123", role: "client", photoURL: "javascript:alert(1)" } });
   check("unsafe photo URL rejected", badPhoto.status === 400);
   const csrf = await call("POST", "/tasks", {
     token: client.data.token, headers: { Origin: "https://evil.example" },
-    body: { title: "CSRF attempt task", category: "Design", description: "This request comes from a foreign origin and must fail.", budget: 1000, deadline: new Date(Date.now() + 864e5).toISOString(), deliverables: "Nothing" },
+    body: { title: "CSRF attempt task", category: "Design", description: "This request comes from a foreign origin and must fail.", budget: 10, deadline: new Date(Date.now() + 864e5).toISOString(), deliverables: "Nothing" },
   });
   check("cross-origin mutating request blocked (CSRF guard)", csrf.status === 403);
 
@@ -82,31 +86,31 @@ try {
 
   const created = await call("POST", "/tasks", {
     token: client.data.token,
-    body: { title: "Test task for smoke check", category: "Development", description: "A long enough description for the smoke test task creation flow.", budget: 5000, deadline: new Date(Date.now() + 5 * 864e5).toISOString(), deliverables: "Working page" },
+    body: { title: "Test task for smoke check", category: "Development", description: "A long enough description for the smoke test task creation flow.", budget: 50, deadline: new Date(Date.now() + 5 * 864e5).toISOString(), deliverables: "Working page" },
   });
   check("client creates task (Open)", created.status === 201 && created.data.task.status === "Open");
   const taskId = created.data.task.id;
 
-  const otherClient = await call("POST", "/auth/register", { body: { name: "Other Client", email: `other${stamp}@test.local`, password: "secret123", role: "client" } });
+  const otherClient = await call("POST", "/auth/register", { body: { name: "Other Client", email: `other${stamp}@test.local`, password: "Secret123", role: "client" } });
   const stealEdit = await call("PUT", `/tasks/${taskId}`, {
     token: otherClient.data.token,
-    body: { title: "Hijacked task title", category: "Design", description: "Trying to edit another client task from a second account.", budget: 1000, deadline: new Date(Date.now() + 864e5).toISOString(), deliverables: "Nothing" },
+    body: { title: "Hijacked task title", category: "Design", description: "Trying to edit another client task from a second account.", budget: 10, deadline: new Date(Date.now() + 864e5).toISOString(), deliverables: "Nothing" },
   });
   check("other client cannot edit someone else's task", stealEdit.status === 403);
   const stealDelete = await call("DELETE", `/tasks/${taskId}`, { token: otherClient.data.token });
   check("other client cannot delete someone else's task", stealDelete.status === 403);
 
   const ownProposal = await call("POST", `/tasks/${taskId}/proposals`, {
-    token: client.data.token, body: { proposedBudget: 4000, estimatedDays: 3, coverNote: "Trying to propose on my own task here." },
+    token: client.data.token, body: { proposedBudget: 40, estimatedDays: 3, coverNote: "Trying to propose on my own task here." },
   });
   check("client cannot propose (role + own task rule)", ownProposal.status === 403);
 
   const proposal = await call("POST", `/tasks/${taskId}/proposals`, {
-    token: freelancer.data.token, body: { proposedBudget: 4500, estimatedDays: 3, coverNote: "I can do this work properly and deliver on time." },
+    token: freelancer.data.token, body: { proposedBudget: 45, estimatedDays: 3, coverNote: "I can do this work properly and deliver on time." },
   });
   check("freelancer submits proposal", proposal.status === 201);
   const proposal2 = await call("POST", `/tasks/${taskId}/proposals`, {
-    token: freelancer2.data.token, body: { proposedBudget: 4200, estimatedDays: 4, coverNote: "I am also interested in this task, please consider me." },
+    token: freelancer2.data.token, body: { proposedBudget: 42, estimatedDays: 4, coverNote: "I am also interested in this task, please consider me." },
   });
   check("second proposal submitted", proposal2.status === 201);
 
@@ -149,14 +153,14 @@ try {
   check("client approves work", approve.status === 200 && approve.data.task.status === "Completed");
 
   const earnings = await call("GET", "/freelancer/earnings", { token: freelancer.data.token });
-  check("earnings released to freelancer", earnings.data.totalEarnings === 4500);
+  check("earnings released to freelancer", earnings.data.totalEarnings === 45);
 
   const freelancerNotes = await call("GET", "/notifications", { token: freelancer.data.token });
   check("freelancer notified (accepted/payment/released)", freelancerNotes.data.notifications.length >= 3);
 
   const block = await call("PATCH", `/admin/users/${freelancer2.data.user.id}/status`, { token: admin.data.token, body: { status: "blocked" } });
   check("admin blocks user", block.status === 200);
-  const blockedLogin = await call("POST", "/auth/login", { body: { email: `free2${stamp}@test.local`, password: "secret123" } });
+  const blockedLogin = await call("POST", "/auth/login", { body: { email: `free2${stamp}@test.local`, password: "Secret123" } });
   check("blocked user cannot log in", blockedLogin.status === 403);
   const unblock = await call("PATCH", `/admin/users/${freelancer2.data.user.id}/status`, { token: admin.data.token, body: { status: "active" } });
   check("admin unblocks user", unblock.status === 200);

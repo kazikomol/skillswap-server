@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { store } from "./store.js";
 import { seedIfEmpty } from "./seed.js";
 
-const CATEGORIES = ["Development", "Design", "Writing", "Marketing", "Video Editing", "Data Entry"];
+const CATEGORIES = ["Design", "Writing", "Development", "Marketing", "Other"];
 const JWT_SECRET = process.env.JWT_SECRET || "skillswap-local-dev-secret-change-me";
 const CLIENT_URL = process.env.CLIENT_URL || "http://localhost:3000";
 const IS_PROD = process.env.NODE_ENV === "production";
@@ -144,7 +144,7 @@ app.post("/api/auth/register", async (req, res) => {
   const { name, email, photoURL, password, role, skills } = req.body || {};
   if (typeof name !== "string" || !name.trim() || name.trim().length > 80) return res.status(400).json({ message: "Please write your name." });
   if (!isEmail(email)) return res.status(400).json({ message: "Please write a valid email address." });
-  if (typeof password !== "string" || password.length < 8 || password.length > 128) return res.status(400).json({ message: "Password must be at least 8 characters." });
+  if (typeof password !== "string" || password.length < 6 || password.length > 128 || !/[A-Z]/.test(password) || !/[a-z]/.test(password)) return res.status(400).json({ message: "Password must be at least 6 characters with 1 capital letter and 1 lowercase letter." });
   if (photoURL && !isSafeUrl(photoURL)) return res.status(400).json({ message: "Photo URL must start with http:// or https://." });
   if (!["client", "freelancer"].includes(role)) return res.status(400).json({ message: "Please choose Client or Freelancer." });
   const cleanEmail = email.trim().toLowerCase();
@@ -156,6 +156,7 @@ app.post("/api/auth/register", async (req, res) => {
     id: id(), name: name.trim(), email: cleanEmail,
     password: bcrypt.hashSync(password, 10), role, status: "active",
     photoURL: photoURL?.trim() || "",
+    bio: "", hourlyRate: 0,
     skills: Array.isArray(skills) ? skills.filter((s) => typeof s === "string").map((s) => s.trim().slice(0, 40)).filter(Boolean).slice(0, 8) : [],
     createdAt: now(),
   };
@@ -194,8 +195,9 @@ app.get("/api/auth/google", (req, res) => {
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) {
     return res.status(501).json({ message: "Google login is not configured yet. Please use email and password." });
   }
-  const role = req.query.role === "freelancer" ? "freelancer" : "client";
-  const state = jwt.sign({ role, purpose: "google-oauth", nonce: crypto.randomUUID() }, JWT_SECRET, { expiresIn: "10m", algorithm: "HS256" });
+  // Assignment rule: new Google users are saved as Client. Freelancers
+  // register through the email form and select the Freelancer option.
+  const state = jwt.sign({ purpose: "google-oauth", nonce: crypto.randomUUID() }, JWT_SECRET, { expiresIn: "10m", algorithm: "HS256" });
   const params = new URLSearchParams({
     client_id: process.env.GOOGLE_CLIENT_ID,
     redirect_uri: `${process.env.SERVER_URL || "http://localhost:5000"}/api/auth/google/callback`,
@@ -208,8 +210,8 @@ app.get("/api/auth/google/callback", async (req, res) => {
   try {
     const { code, state } = req.query;
     if (typeof code !== "string" || typeof state !== "string") throw new Error("Missing Google code/state");
-    const { role, purpose } = jwt.verify(state, JWT_SECRET, { algorithms: ["HS256"] });
-    if (purpose !== "google-oauth" || !["client", "freelancer"].includes(role)) throw new Error("Bad Google state");
+    const { purpose } = jwt.verify(state, JWT_SECRET, { algorithms: ["HS256"] });
+    if (purpose !== "google-oauth") throw new Error("Bad Google state");
     const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
       method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({
@@ -232,14 +234,14 @@ app.get("/api/auth/google/callback", async (req, res) => {
     if (!user) {
       user = {
         id: id(), name: cleanText(profile.name, 80) || "SkillSwap User", email: googleEmail, googleId: profile.sub || "",
-        password: null, role, status: "active", photoURL: isSafeUrl(profile.picture || "") ? profile.picture : "",
+        password: null, role: "client", status: "active", bio: "", hourlyRate: 0, photoURL: isSafeUrl(profile.picture || "") ? profile.picture : "",
         skills: [], createdAt: now(),
       };
       await store.insert("users", user);
     }
     if (user.status === "blocked") return res.redirect(`${CLIENT_URL}/login?error=blocked`);
     setAuthCookie(res, user);
-    res.redirect(`${CLIENT_URL}/dashboard/${user.role}`);
+    res.redirect(user.role === "client" ? `${CLIENT_URL}/` : `${CLIENT_URL}/dashboard/${user.role}`);
   } catch {
     res.redirect(`${CLIENT_URL}/login?error=google`);
   }
@@ -300,7 +302,7 @@ function validateTask(body) {
   if (typeof title !== "string" || title.trim().length < 8 || title.trim().length > 120) return "Title should be between 8 and 120 characters.";
   if (!CATEGORIES.includes(category)) return "Please choose a valid category.";
   if (typeof description !== "string" || description.trim().length < 30 || description.trim().length > 3000) return "Please write a description of 30 to 3000 characters so freelancers understand the work.";
-  if (!Number.isFinite(Number(budget)) || Number(budget) < 100 || Number(budget) > 10000000) return "Budget should be between ৳100 and ৳10,000,000.";
+  if (!Number.isFinite(Number(budget)) || Number(budget) < 5 || Number(budget) > 100000) return "Budget should be between $5 and $100,000 USD.";
   if (!deadline || Number.isNaN(Date.parse(deadline))) return "Please choose a deadline.";
   if (typeof deliverables !== "string" || !deliverables.trim() || deliverables.trim().length > 1000) return "Please write what the freelancer must deliver.";
   return null;
@@ -409,7 +411,7 @@ app.post("/api/client/tasks/:id/approve", requireAuth, requireRole("client"), as
     status: "Completed",
     submission: { ...task.submission, approvedAt: now() },
   });
-  await notify(payment.freelancerId, "payment-released", `Your work on "${task.title}" was approved and ৳${payment.amount.toLocaleString()} was released to your earnings.`, task.id);
+  await notify(payment.freelancerId, "payment-released", `Your work on "${task.title}" was approved and $${payment.amount.toLocaleString()} was released to your earnings.`, task.id);
   res.json({ task: taskWithClient(updated), message: "Work approved. Payment released to the freelancer." });
 });
 
@@ -420,7 +422,7 @@ app.post("/api/tasks/:id/proposals", requireAuth, requireRole("freelancer"), asy
   if (task.clientId === req.user.id) return res.status(400).json({ message: "You cannot submit a proposal to your own task." });
   if (task.status !== "Open") return res.status(400).json({ message: "This task is not open for proposals anymore." });
   const { proposedBudget, estimatedDays, coverNote } = req.body || {};
-  if (!Number.isFinite(Number(proposedBudget)) || Number(proposedBudget) < 100 || Number(proposedBudget) > 10000000) return res.status(400).json({ message: "Proposed budget should be between ৳100 and ৳10,000,000." });
+  if (!Number.isFinite(Number(proposedBudget)) || Number(proposedBudget) < 5 || Number(proposedBudget) > 100000) return res.status(400).json({ message: "Proposed budget should be between $5 and $100,000 USD." });
   if (!Number.isInteger(Number(estimatedDays)) || Number(estimatedDays) < 1 || Number(estimatedDays) > 365) return res.status(400).json({ message: "Please write how many days you need (1 to 365)." });
   if (typeof coverNote !== "string" || coverNote.trim().length < 20 || coverNote.trim().length > 2000) return res.status(400).json({ message: "Please write a cover note of 20 to 2000 characters." });
   const existing = store.findOne("proposals", (p) => p.taskId === task.id && p.freelancerId === req.user.id && p.status === "Pending");
@@ -548,7 +550,7 @@ async function stripeWebhook(req, res) {
     const session = event.data.object;
     const payment = store.byId("payments", session.metadata?.paymentId || "");
     if (payment && session.payment_status === "paid" &&
-        session.amount_total === Math.round(payment.amount * 100) && session.currency === "bdt") {
+        session.amount_total === Math.round(payment.amount * 100) && session.currency === "usd") {
       await markPaymentPaid(payment);
     }
   }
@@ -565,7 +567,7 @@ async function markPaymentPaid(payment) {
   const updated = await store.update("payments", payment.id, { status: "paid", paidAt: now() });
   const task = store.byId("tasks", payment.taskId);
   if (task && task.status === "Open") await store.update("tasks", task.id, { status: "In Progress" });
-  await notify(payment.freelancerId, "payment-confirmed", `Payment of ৳${payment.amount.toLocaleString()} for "${task?.title}" is confirmed. You can start the work now.`, payment.taskId);
+  await notify(payment.freelancerId, "payment-confirmed", `Payment of $${payment.amount.toLocaleString()} for "${task?.title}" is confirmed. You can start the work now.`, payment.taskId);
   return updated;
 }
 
@@ -595,7 +597,7 @@ app.post("/api/payments/checkout/:proposalId", requireAuth, requireRole("client"
       mode: "payment",
       line_items: [{
         price_data: {
-          currency: "bdt",
+          currency: "usd",
           product_data: { name: `SkillSwap task: ${task.title}` },
           unit_amount: Math.round(proposal.proposedBudget * 100),
         },
@@ -627,7 +629,7 @@ app.get("/api/payments/verify", requireAuth, requireRole("client"), async (req, 
   if (session.payment_status !== "paid") return res.status(400).json({ message: "Payment is not completed yet." });
   const payment = store.byId("payments", session.metadata?.paymentId || "");
   if (!payment || payment.clientId !== req.user.id) return res.status(404).json({ message: "Payment record not found." });
-  if (session.amount_total !== Math.round(payment.amount * 100) || session.currency !== "bdt") {
+  if (session.amount_total !== Math.round(payment.amount * 100) || session.currency !== "usd") {
     return res.status(400).json({ message: "Payment amount does not match this task." });
   }
   await markPaymentPaid(payment);
