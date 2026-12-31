@@ -3,8 +3,29 @@
 Node.js + Express API for SkillSwap. The separate client repo is a Next.js website. It handles authentication, tasks, proposals, Stripe
 payments, notifications and the three role dashboards (client, freelancer, admin).
 
+**Purpose:** API for SkillSwap, a freelance micro-task marketplace where
+clients post small tasks, freelancers propose and deliver work, and payment
+is released after client approval.
+
 **Live API link:** _add the deployed link here after deployment_
 **Client repository:** `skillswap-client` (separate repo)
+
+## Key features
+
+- JWT auth in httpOnly cookie, role protection, blocked-user rule
+- Tasks, proposals, payments, reviews, notifications, freelancer profiles
+- Stripe Checkout with server `/confirm-session` verification
+- Google OAuth (new Google users join as Client)
+- MongoDB Atlas in production; seed data with USD budgets and reviews
+
+## npm packages used
+
+- `express` — API server
+- `mongodb` — MongoDB Atlas driver
+- `jsonwebtoken`, `bcryptjs` — JWT login and password hashing
+- `stripe` — Stripe Checkout payments
+- `cors`, `helmet`, `express-rate-limit` — security
+- `dotenv` — environment variables
 
 ## Tech stack
 
@@ -126,9 +147,9 @@ New Google users become Client or Freelancer only — the role chosen on the
 register page is carried through the OAuth state, an existing account keeps
 its own role, and Google can never create an admin. Blocked users are denied.
 
-## Seeded accounts
+## Test accounts
 
-Created by the seed script for testing. Change passwords before real use.
+Created for testing. Change passwords before real use.
 
 - **Admin:** `admin@skillswap.local` / `Admin@12345` (admin cannot be created
   from the register page; it is seeded in the database)
@@ -141,7 +162,7 @@ Created by the seed script for testing. Change passwords before real use.
 - `/api/tasks` — browse (search/filter/sort/pagination), featured, details, create/edit/delete
 - `/api/tasks/:id/proposals`, `/api/proposals/:id/accept|reject|withdraw`
 - `/api/client/*`, `/api/freelancer/*`, `/api/admin/*` — role dashboards
-- `/api/payments/checkout/:proposalId`, `/api/payments/verify`
+- `/api/payments/checkout/:proposalId`, `/api/confirm-session` (Stripe verification)
 - `/api/notifications` — list, mark read, mark all read
 
 ## Test
@@ -150,7 +171,7 @@ Created by the seed script for testing. Change passwords before real use.
 npm test
 ```
 
-Runs 40 API smoke checks on a test port with fresh starter data: the full
+Runs 50 API smoke checks on a test port with fresh starter data: the full
 flow (register, propose, accept, pay, submit work, approve, earnings,
 notifications, admin block/unblock) plus security checks (unauthenticated and
 wrong-role access, editing another client's task, injection-style query
@@ -192,6 +213,6 @@ Implemented in code (this is a checklist, not a claim of being "100% secure"):
   traces, secrets only in `.env` (gitignored) with `.env.example` as a guide.
 
 Still depends on deployment: real `JWT_SECRET`, Atlas network access rules,
-Stripe/Google keys, HTTPS on both domains, and changing seeded passwords.
-#   s k i l l s w a p - s e r v e r  
- 
+Stripe/Google keys, HTTPS on both domains, and changing test passwords.
+
+# skillswap-server
