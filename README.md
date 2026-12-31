@@ -83,15 +83,6 @@ Copy `.env.example` to `.env`. Never commit `.env`.
 | `GOOGLE_CLIENT_SECRET` | Google OAuth client secret |
 | `NODE_ENV` | `production` when deployed |
 
-## Test Accounts
-
-> Change passwords before real use.
-
-| Role | Email | Password |
-| --- | --- | --- |
-| Admin | `admin@skillswap.local` | `Admin@12345` |
-| Client | `tanvir@skillswap.local` | `Client@12345` |
-| Freelancer | `arif@skillswap.local` | `Freelancer@12345` |
 
 ## Deployment
 
