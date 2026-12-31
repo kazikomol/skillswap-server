@@ -7,7 +7,7 @@ payments, notifications and the three role dashboards (client, freelancer, admin
 clients post small tasks, freelancers propose and deliver work, and payment
 is released after client approval.
 
-**Live API link:** _add the deployed link here after deployment_
+**Live API link:** https://skillswap-server-kohl.vercel.app
 **Client repository:** `skillswap-client` (separate repo)
 
 ## Key features
@@ -147,9 +147,9 @@ New Google users become Client or Freelancer only — the role chosen on the
 register page is carried through the OAuth state, an existing account keeps
 its own role, and Google can never create an admin. Blocked users are denied.
 
-## Test accounts
+## Seeded accounts
 
-Created for testing. Change passwords before real use.
+Created by the seed script for testing. Change passwords before real use.
 
 - **Admin:** `admin@skillswap.local` / `Admin@12345` (admin cannot be created
   from the register page; it is seeded in the database)
@@ -213,6 +213,6 @@ Implemented in code (this is a checklist, not a claim of being "100% secure"):
   traces, secrets only in `.env` (gitignored) with `.env.example` as a guide.
 
 Still depends on deployment: real `JWT_SECRET`, Atlas network access rules,
-Stripe/Google keys, HTTPS on both domains, and changing test passwords.
+Stripe/Google keys, HTTPS on both domains, and changing seeded passwords.
 
 # skillswap-server
