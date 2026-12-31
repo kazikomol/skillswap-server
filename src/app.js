@@ -24,6 +24,25 @@ const ALLOWED_ORIGINS = IS_PROD
 const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
 
 export const app = express();
+let readyPromise = null;
+export function ensureReady() {
+  if (!readyPromise) {
+    readyPromise = (async () => {
+      const mode = await store.init();
+      const seeded = await seedIfEmpty();
+      return { mode, seeded };
+    })();
+  }
+  return readyPromise;
+}
+app.use(async (req, res, next) => {
+  try {
+    await ensureReady();
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+});
 app.disable("x-powered-by");
 app.set("trust proxy", 1);
 app.use(helmet({ crossOriginResourcePolicy: { policy: "same-site" } }));
@@ -815,8 +834,7 @@ app.use((err, req, res, next) => {
 });
 
 export async function start(port = process.env.PORT || 5000) {
-  const mode = await store.init();
-  const seeded = await seedIfEmpty();
+  const { mode, seeded } = await ensureReady();
   const server = app.listen(port, () => {
     console.log(`SkillSwap server running on http://localhost:${port} (database: ${mode}${seeded ? ", starter data added" : ""})`);
   });
